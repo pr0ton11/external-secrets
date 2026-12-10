@@ -52,6 +52,7 @@ const (
 	// Secret Server search call authenticates the client and returns an empty
 	// result set when no records match.
 	validateSearchText = "external-secrets-validation-check"
+	errCreateMetadata  = "folderId and secretTemplateId must be set in metadata to create a secret"
 )
 
 // isNotFoundError checks if an error indicates a secret was not found.
@@ -148,6 +149,8 @@ type client struct {
 	disableSiteIDValidation bool
 }
 
+var _ esv1.PushSecretGroupClient = (*client)(nil)
+
 var _ esv1.SecretsClient = &client{}
 
 // GetSecret supports several lookup modes:
@@ -207,33 +210,21 @@ func (c *client) PushSecret(ctx context.Context, secret *corev1.Secret, data esv
 		return errors.New("remote key must be defined")
 	}
 
-	value, err := esutils.ExtractSecretData(data, secret)
+	rawValue, err := esutils.ExtractSecretData(data, secret)
 	if err != nil {
 		return fmt.Errorf("failed to extract secret data: %w", err)
 	}
-
-	if !utf8.Valid(value) {
-		return errors.New("secret value is not valid UTF-8")
-	}
-
-	meta, err := metadata.ParseMetadataParameters[PushSecretMetadataSpec](data.GetMetadata())
+	value, err := pushValue(rawValue)
 	if err != nil {
-		return fmt.Errorf("failed to parse metadata: %w", err)
+		return err
 	}
 
-	// Resolve the effective folder ID for both lookups AND creation.
-	// A folderId encoded in the remoteKey takes precedence over metadata
-	// (delete and existence-check never see metadata, so the prefix must win
-	// to keep lookup and creation consistent).
-	folderID := 0
-	if meta != nil {
-		folderID = meta.Spec.FolderID
-	}
-	if prefixFolderID, _, ok := parseFolderPrefix(data.GetRemoteKey()); ok {
-		folderID = prefixFolderID
+	meta, err := pushMetadata(data)
+	if err != nil {
+		return err
 	}
 
-	existingSecret, err := c.findExistingSecret(ctx, data.GetRemoteKey(), folderID)
+	existingSecret, err := c.findExistingSecret(ctx, data.GetRemoteKey(), meta.FolderID)
 	if err != nil {
 		if !isNotFoundError(err) {
 			return fmt.Errorf("failed to get secret: %w", err)
@@ -243,26 +234,113 @@ func (c *client) PushSecret(ctx context.Context, secret *corev1.Secret, data esv
 
 	if existingSecret != nil {
 		// Update existing secret
-		return c.updateSecret(existingSecret, data.GetProperty(), string(value))
+		return c.updateSecret(existingSecret, data.GetProperty(), value)
 	}
 
-	if meta == nil || meta.Spec.SecretTemplateID <= 0 {
-		return errors.New("folderId and secretTemplateId must be set in metadata to create a secret")
+	if meta.SecretTemplateID <= 0 || meta.FolderID <= 0 {
+		return errors.New(errCreateMetadata)
 	}
 
-	// Use the effective folderID (prefix-overridden or metadata-supplied) for creation.
-	if folderID <= 0 {
-		return errors.New("folderId and secretTemplateId must be set in metadata to create a secret")
-	}
-
-	siteID, err := c.resolveSiteID(meta.Spec.SiteID)
+	siteID, err := c.resolveSiteID(meta.SiteID)
 	if err != nil {
 		return err
 	}
 
-	createSpec := meta.Spec
-	createSpec.FolderID = folderID
-	return c.createSecret(data.GetRemoteKey(), data.GetProperty(), string(value), createSpec, siteID)
+	return c.createSecret(data.GetRemoteKey(), []pushField{{property: data.GetProperty(), value: value}}, meta, siteID)
+}
+
+type pushField struct {
+	property string
+	value    string
+}
+
+// PushSecretGroup creates a missing secret with all its mapped properties.
+func (c *client) PushSecretGroup(ctx context.Context, writes []esv1.PushSecretWrite) (bool, error) {
+	if len(writes) < 2 || writes[0].Data.GetProperty() == "" {
+		return false, nil
+	}
+	key := writes[0].Data.GetRemoteKey()
+	if key == "" {
+		return false, errors.New("remote key must be defined")
+	}
+	meta, err := pushMetadata(writes[0].Data)
+	if err != nil {
+		return false, err
+	}
+	existing, err := c.findExistingSecret(ctx, key, meta.FolderID)
+	if err != nil && !isNotFoundError(err) {
+		return false, fmt.Errorf("failed to get secret: %w", err)
+	}
+	if existing != nil {
+		return false, nil
+	}
+
+	specs := make([]PushSecretMetadataSpec, 0, len(writes)-1)
+	for _, write := range writes[1:] {
+		if write.Data.GetRemoteKey() != key || write.Data.GetProperty() == "" {
+			return false, nil
+		}
+		spec, err := pushMetadata(write.Data)
+		if err != nil {
+			return false, err
+		}
+		if spec.FolderID != meta.FolderID {
+			return false, nil
+		}
+		specs = append(specs, spec)
+	}
+
+	if meta.SecretTemplateID <= 0 || meta.FolderID <= 0 {
+		return false, errors.New(errCreateMetadata)
+	}
+	siteID, err := c.resolveSiteID(meta.SiteID)
+	if err != nil {
+		return false, err
+	}
+	for _, spec := range specs {
+		if spec.SecretTemplateID != 0 && spec.SecretTemplateID != meta.SecretTemplateID {
+			return false, errors.New("conflicting secretTemplateId values for grouped secret creation")
+		}
+		if spec.SiteID != nil && *spec.SiteID != siteID {
+			return false, errors.New("conflicting siteId values for grouped secret creation")
+		}
+	}
+
+	fields := make([]pushField, 0, len(writes))
+	for _, write := range writes {
+		value, err := pushValue(write.Value)
+		if err != nil {
+			return false, err
+		}
+		fields = append(fields, pushField{property: write.Data.GetProperty(), value: value})
+	}
+	if err := c.createSecret(key, fields, meta, siteID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func pushValue(value []byte) (string, error) {
+	if !utf8.Valid(value) {
+		return "", errors.New("secret value is not valid UTF-8")
+	}
+	return string(value), nil
+}
+
+func pushMetadata(data esv1.PushSecretData) (PushSecretMetadataSpec, error) {
+	meta, err := metadata.ParseMetadataParameters[PushSecretMetadataSpec](data.GetMetadata())
+	if err != nil {
+		return PushSecretMetadataSpec{}, fmt.Errorf("failed to parse metadata: %w", err)
+	}
+	var spec PushSecretMetadataSpec
+	if meta != nil {
+		spec = meta.Spec
+	}
+	// The prefix takes precedence so push, delete, and existence checks agree.
+	if folderID, _, ok := parseFolderPrefix(data.GetRemoteKey()); ok {
+		spec.FolderID = folderID
+	}
+	return spec, nil
 }
 
 func (c *client) resolveSiteID(metadataSiteID *int) (int, error) {
@@ -311,9 +389,7 @@ func (c *client) updateSecret(secret *server.Secret, property, value string) err
 }
 
 // createSecret creates a new secret in Delinea Secret Server.
-// Only the targeted field is populated; other required template fields
-// may cause an API error.
-func (c *client) createSecret(name, property, value string, meta PushSecretMetadataSpec, siteID int) error {
+func (c *client) createSecret(name string, fields []pushField, meta PushSecretMetadataSpec, siteID int) error {
 	template, err := c.api.SecretTemplate(meta.SecretTemplateID)
 	if err != nil {
 		return fmt.Errorf("failed to get secret template: %w", err)
@@ -347,27 +423,33 @@ func (c *client) createSecret(name, property, value string, meta PushSecretMetad
 		FolderID:         meta.FolderID,
 		SiteID:           siteID,
 		SecretTemplateID: meta.SecretTemplateID,
-		Fields:           make([]server.SecretField, 0),
+		Fields:           make([]server.SecretField, 0, len(fields)),
 	}
 
-	if property == "" {
-		// No property specified: use the first template field.
-		if len(template.Fields) == 0 {
-			return errors.New("secret template has no fields")
+	fieldPositions := make(map[int]int, len(fields))
+	for _, field := range fields {
+		var fieldID int
+		if field.property == "" {
+			if len(template.Fields) == 0 {
+				return errors.New("secret template has no fields")
+			}
+			fieldID = template.Fields[0].SecretTemplateFieldID
+		} else {
+			var found bool
+			fieldID, found = findTemplateFieldID(template, field.property)
+			if !found {
+				return fmt.Errorf("field %s not found in secret template", field.property)
+			}
 		}
-		newSecret.Fields = append(newSecret.Fields, server.SecretField{
-			FieldID:   template.Fields[0].SecretTemplateFieldID,
-			ItemValue: value,
-		})
-	} else {
-		// Use the field matching the specified property.
-		fieldID, found := findTemplateFieldID(template, property)
-		if !found {
-			return fmt.Errorf("field %s not found in secret template", property)
+		// A field name and slug can refer to the same field. Keep the last mapping.
+		if position, exists := fieldPositions[fieldID]; exists {
+			newSecret.Fields[position].ItemValue = field.value
+			continue
 		}
+		fieldPositions[fieldID] = len(newSecret.Fields)
 		newSecret.Fields = append(newSecret.Fields, server.SecretField{
 			FieldID:   fieldID,
-			ItemValue: value,
+			ItemValue: field.value,
 		})
 	}
 

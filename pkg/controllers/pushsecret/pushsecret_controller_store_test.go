@@ -17,13 +17,110 @@ limitations under the License.
 package pushsecret
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	esapi "github.com/external-secrets/external-secrets/apis/externalsecrets/v1alpha1"
+	"github.com/external-secrets/external-secrets/runtime/testing/fake"
 )
+
+type groupedPushClient struct {
+	*fake.Client
+	create func([]esv1.PushSecretWrite) (bool, error)
+}
+
+func (c groupedPushClient) PushSecretGroup(_ context.Context, writes []esv1.PushSecretWrite) (bool, error) {
+	return c.create(writes)
+}
+
+func TestPushStoreEntriesGroupedCreation(t *testing.T) {
+	mapping := func(key, property, source string) esapi.PushSecretData {
+		return esapi.PushSecretData{Match: esapi.PushSecretMatch{
+			SecretKey: source,
+			RemoteRef: esapi.PushSecretRemoteRef{RemoteKey: key, Property: property},
+		}}
+	}
+	url := mapping("web", "url", "a_b")
+	url.ConversionStrategy = esapi.PushSecretConversionReverseUnicode
+	username := mapping("web", "username", "a_U005f_b")
+	other := mapping("other", "username", "a_U005f_b")
+	source := &v1.Secret{Data: map[string][]byte{"a_U005f_b": []byte("test value")}}
+	rejected := errors.New("API_RequiredFieldMissing")
+
+	tests := []struct {
+		name         string
+		legacyClient bool
+		ifNotExists  bool
+		exists       bool
+		created      bool
+		createErr    error
+		mappings     []esapi.PushSecretData
+		wantGroups   int
+		wantSingle   int
+		wantSynced   int
+	}{
+		{name: "create and isolate another remote key", created: true, wantGroups: 1, wantSingle: 1, wantSynced: 3},
+		{name: "record no mappings for the rejected group", createErr: rejected, wantGroups: 1},
+		{name: "update an existing target individually", wantGroups: 1, wantSingle: 3, wantSynced: 3},
+		{name: "create missing target under IfNotExists", ifNotExists: true, created: true, wantGroups: 1, wantSingle: 1, wantSynced: 3},
+		{name: "skip existing target under IfNotExists", ifNotExists: true, exists: true, wantSingle: 1, wantSynced: 3},
+		{name: "keep the legacy provider path", legacyClient: true, wantSingle: 3, wantSynced: 3},
+		{name: "preserve a whole-secret mapping", mappings: []esapi.PushSecretData{url, username, mapping("web", "", "")}, wantSingle: 3, wantSynced: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mappings := tt.mappings
+			if mappings == nil {
+				mappings = []esapi.PushSecretData{url, other, username}
+			}
+			singleCalls := 0
+			base := fake.New().WithSecretExistsFn(func(_ context.Context, ref esv1.PushSecretRemoteRef) (bool, error) {
+				return tt.exists && ref.GetRemoteKey() == "web", nil
+			}).WithSetSecretFn(func() error {
+				singleCalls++
+				return nil
+			})
+			groupCalls := 0
+			var provider esv1.SecretsClient = base
+			if !tt.legacyClient {
+				provider = groupedPushClient{Client: base, create: func(writes []esv1.PushSecretWrite) (bool, error) {
+					groupCalls++
+					require.Len(t, writes, 2)
+					require.Equal(t, url, writes[0].Data)
+					require.Equal(t, username, writes[1].Data)
+					require.Equal(t, []byte("test value"), writes[0].Value)
+					require.Equal(t, []byte("test value"), writes[1].Value)
+					return tt.created, tt.createErr
+				}}
+			}
+			params := pushEntryParams{originalData: source.Data}
+			if tt.ifNotExists {
+				params.updatePolicy = esapi.PushSecretUpdatePolicyIfNotExists
+			}
+			synced := make(map[string]esapi.PushSecretData)
+			err := (&Reconciler{}).pushStoreEntries(t.Context(), provider, source, params, mappings, nil, synced)
+			if tt.createErr != nil {
+				require.ErrorContains(t, err, tt.createErr.Error())
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantGroups, groupCalls)
+			require.Equal(t, tt.wantSingle, singleCalls)
+			require.Len(t, synced, tt.wantSynced)
+			if tt.wantSynced > 0 {
+				for _, entry := range mappings {
+					require.Equal(t, entry, synced[statusRef(entry)])
+				}
+			}
+		})
+	}
+}
 
 func TestRemoveUnmanagedStoresWithMixedKinds(t *testing.T) {
 	clusterRef := esapi.PushSecretStoreRef{Name: "shared", Kind: esv1.ClusterSecretStoreKind}

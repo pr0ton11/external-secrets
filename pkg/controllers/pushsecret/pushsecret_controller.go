@@ -581,22 +581,105 @@ func (r *Reconciler) handlePushSecretDataForStore(
 		return out, fmt.Errorf("failed to merge data entries: %w", err)
 	}
 
-	originalStoreSecretData := storeSecret.Data
+	return out, r.pushStoreEntries(ctx, secretClient, storeSecret, pushEntryParams{
+		updatePolicy: ps.Spec.UpdatePolicy,
+		originalData: storeSecret.Data,
+		storeName:    si.Name,
+	}, allData, bundleOverrides, out[storeKey])
+}
 
-	for _, data := range allData {
-		params := pushEntryParams{
-			data:         data,
-			updatePolicy: ps.Spec.UpdatePolicy,
-			originalData: originalStoreSecretData,
-			dataOverride: bundleOverrides[statusRef(data)],
-			storeName:    si.Name,
-		}
-		if err := r.pushSecretEntry(ctx, secretClient, storeSecret, params); err != nil {
-			return out, err
-		}
-		out[storeKey][statusRef(data)] = data
+func (r *Reconciler) pushStoreEntries(
+	ctx context.Context,
+	secretClient esv1.SecretsClient,
+	storeSecret *v1.Secret,
+	params pushEntryParams,
+	allData []esapi.PushSecretData,
+	bundleOverrides map[string]map[string][]byte,
+	synced map[string]esapi.PushSecretData,
+) error {
+	groupClient, grouped := secretClient.(esv1.PushSecretGroupClient)
+	var groups map[string][]esapi.PushSecretData
+	if grouped {
+		groups = groupPropertyMappings(allData)
 	}
-	return out, nil
+	completed := make(map[string]bool)
+	for _, data := range allData {
+		key := data.GetRemoteKey()
+		if completed[key] {
+			continue
+		}
+		if group := groups[key]; len(group) > 1 {
+			delete(groups, key)
+			handled, err := pushSecretGroup(ctx, groupClient, params, group)
+			if err != nil {
+				return err
+			}
+			if handled {
+				for _, entry := range group {
+					synced[statusRef(entry)] = entry
+				}
+				completed[key] = true
+				continue
+			}
+		}
+		params.data = data
+		params.dataOverride = bundleOverrides[statusRef(data)]
+		if err := r.pushSecretEntry(ctx, secretClient, storeSecret, params); err != nil {
+			return err
+		}
+		synced[statusRef(data)] = data
+	}
+	return nil
+}
+
+func groupPropertyMappings(entries []esapi.PushSecretData) map[string][]esapi.PushSecretData {
+	groups := make(map[string][]esapi.PushSecretData)
+	for _, entry := range entries {
+		key := entry.GetRemoteKey()
+		if entry.GetProperty() == "" {
+			// A whole-secret mapping keeps all writes for this key on the per-entry path.
+			groups[key] = nil
+		} else if group, seen := groups[key]; !seen || group != nil {
+			groups[key] = append(group, entry)
+		}
+	}
+	return groups
+}
+
+func pushSecretGroup(
+	ctx context.Context,
+	groupClient esv1.PushSecretGroupClient,
+	params pushEntryParams,
+	group []esapi.PushSecretData,
+) (bool, error) {
+	writes := make([]esv1.PushSecretWrite, 0, len(group))
+	for _, entry := range group {
+		params.data = entry
+		params.dataOverride = nil
+		secretData, err := preparePushData(params)
+		if err != nil {
+			return false, err
+		}
+		value, err := esutils.ExtractSecretData(entry, &v1.Secret{Data: secretData})
+		if err != nil {
+			return false, fmt.Errorf("failed to extract secret data: %w", err)
+		}
+		writes = append(writes, esv1.PushSecretWrite{Data: entry, Value: value})
+	}
+
+	if params.updatePolicy == esapi.PushSecretUpdatePolicyIfNotExists {
+		ref := esapi.PushSecretRemoteRef{RemoteKey: group[0].GetRemoteKey()}
+		skip, err := secretExists(ctx, groupClient, ref)
+		if err != nil || skip {
+			return skip, err
+		}
+	}
+
+	created, err := groupClient.PushSecretGroup(ctx, writes)
+	if err != nil {
+		return false, fmt.Errorf(errSetSecretFailed, group[0].GetRemoteKey(), params.storeName, err)
+	}
+	return created, nil
 }
 
 // pushEntryParams groups the parameters for pushSecretEntry to keep the
@@ -619,6 +702,34 @@ func (r *Reconciler) pushSecretEntry(
 	storeSecret *v1.Secret,
 	params pushEntryParams,
 ) error {
+	secretData, err := preparePushData(params)
+	if err != nil {
+		return err
+	}
+	if params.updatePolicy == esapi.PushSecretUpdatePolicyIfNotExists {
+		skip, err := secretExists(ctx, secretClient, params.data.Match.RemoteRef)
+		if err != nil || skip {
+			return err
+		}
+	}
+
+	localSecret := storeSecret.DeepCopy()
+	localSecret.Data = secretData
+	if err := secretClient.PushSecret(ctx, localSecret, params.data); err != nil {
+		return fmt.Errorf(errSetSecretFailed, params.data.GetSecretKey(), params.storeName, err)
+	}
+	return nil
+}
+
+func secretExists(ctx context.Context, secretClient esv1.SecretsClient, ref esv1.PushSecretRemoteRef) (bool, error) {
+	exists, err := secretClient.SecretExists(ctx, ref)
+	if err != nil {
+		return false, fmt.Errorf("could not verify if secret exists in store: %w", err)
+	}
+	return exists, nil
+}
+
+func preparePushData(params pushEntryParams) (map[string][]byte, error) {
 	sourceData := params.originalData
 	if params.dataOverride != nil {
 		sourceData = params.dataOverride
@@ -626,30 +737,15 @@ func (r *Reconciler) pushSecretEntry(
 
 	secretData, err := esutils.ReverseKeys(params.data.ConversionStrategy, sourceData)
 	if err != nil {
-		return fmt.Errorf(errConvert, err)
+		return nil, fmt.Errorf(errConvert, err)
 	}
 
 	key := params.data.GetSecretKey()
 	if !secretKeyExists(key, secretData) {
-		return ctrlutil.Safe(fmt.Errorf("secret key %v does not exist", key))
+		return nil, ctrlutil.Safe(fmt.Errorf("secret key %v does not exist", key))
 	}
 
-	if params.updatePolicy == esapi.PushSecretUpdatePolicyIfNotExists {
-		exists, err := secretClient.SecretExists(ctx, params.data.Match.RemoteRef)
-		if err != nil {
-			return fmt.Errorf("could not verify if secret exists in store: %w", err)
-		}
-		if exists {
-			return nil
-		}
-	}
-
-	localSecret := storeSecret.DeepCopy()
-	localSecret.Data = secretData
-	if err := secretClient.PushSecret(ctx, localSecret, params.data); err != nil {
-		return fmt.Errorf(errSetSecretFailed, key, params.storeName, err)
-	}
-	return nil
+	return secretData, nil
 }
 
 func secretKeyExists(key string, data map[string][]byte) bool {

@@ -99,6 +99,25 @@ type SecretsClient interface {
 	Close(ctx context.Context) error
 }
 
+// +kubebuilder:object:generate=false
+
+// PushSecretGroupClient optionally creates a missing remote secret from multiple property mappings.
+type PushSecretGroupClient interface {
+	SecretsClient
+
+	// PushSecretGroup receives ordered writes for the same remote key. A false result
+	// with no error means the caller should process the writes individually.
+	PushSecretGroup(ctx context.Context, writes []PushSecretWrite) (created bool, err error)
+}
+
+// +kubebuilder:object:generate=false
+
+// PushSecretWrite contains a property mapping and its value after source key conversion.
+type PushSecretWrite struct {
+	Data  PushSecretData
+	Value []byte
+}
+
 // NoSecretErr is a sentinel error for when a secret is not found.
 var NoSecretErr = NoSecretError{}
 
